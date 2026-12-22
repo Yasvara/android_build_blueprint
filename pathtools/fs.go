@@ -22,6 +22,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -143,8 +144,22 @@ type osFs struct {
 }
 
 func NewOsFs(path string) FileSystem {
-	// Darwin has a default limit of 256 open files, rate limit open files to 200
+	// Darwin has a default limit of 256 open files, rate limit open files to 200.
+	// On Linux, raise the limit (up to 1024, safely bounded by RLIMIT_NOFILE) so
+	// multi-core hosts aren't artificially throttled.
 	limit := 200
+	if runtime.GOOS == "linux" {
+		limit = 1024
+		var rlim syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rlim); err == nil {
+			const reserve = 128
+			if rlim.Cur > reserve && rlim.Cur-reserve < uint64(limit) {
+				limit = int(rlim.Cur - reserve)
+			} else if rlim.Cur <= reserve && rlim.Cur > 1 {
+				limit = int(rlim.Cur / 2)
+			}
+		}
+	}
 	return &osFs{
 		srcDir:        path,
 		openFilesChan: make(chan bool, limit),

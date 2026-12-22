@@ -17,6 +17,7 @@ package blueprint
 import (
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 
 	"github.com/google/blueprint/pool"
@@ -297,16 +298,122 @@ func (t *transitionMutatorImpl) propagateMutator(mctx BaseModuleContext) {
 
 	outgoingTransitionVariationCache := make([][]string, len(transitionVariations))
 	transitionInfos := make([]TransitionInfo, 0, len(transitionVariations))
-	for srcVariationIndex, srcVariation := range transitionVariations {
-		srcVariationTransitionCache := make([]string, len(module.directDeps))
-		for depIndex, dep := range module.directDeps {
-			transitionInfo := t.transition(mctx)(mctx.moduleInfo(), transitionInfoMap[srcVariation], dep.module, dep.tag)
-			variation := transitionInfo.Variation()
-			srcVariationTransitionCache[depIndex] = variation
-			t.addRequiredVariation(dep.module, variation, transitionInfo)
+	directDeps := module.directDeps
+	numDeps := len(directDeps)
+	if numDeps == 0 {
+		for srcVariationIndex, srcVariation := range transitionVariations {
+			outgoingTransitionVariationCache[srcVariationIndex] = make([]string, 0)
+			transitionInfos = append(transitionInfos, transitionInfoMap[srcVariation])
 		}
-		outgoingTransitionVariationCache[srcVariationIndex] = srcVariationTransitionCache
-		transitionInfos = append(transitionInfos, transitionInfoMap[srcVariation])
+	} else {
+		ctx := mctx.base().context
+		config := mctx.Config()
+		outCtx := outgoingTransitionContextPool.Get()
+		inCtx := incomingTransitionContextPool.Get()
+
+		const smallOutgoingCacheSize = 8
+		useCache := numDeps > 1
+
+		for srcVariationIndex, srcVariation := range transitionVariations {
+			srcTransitionInfo := transitionInfoMap[srcVariation]
+			srcVariationTransitionCache := make([]string, numDeps)
+
+			var smallCache [smallOutgoingCacheSize]outgoingTransitionCacheEntry
+			smallCacheLen := 0
+			lastCacheIdx := 0
+			var overflowCache map[DependencyTag]TransitionInfo
+
+			for depIndex, dep := range directDeps {
+				depTag := dep.tag
+				var outgoingTransitionInfo TransitionInfo
+				cached := false
+				comparableTag := false
+
+				if useCache {
+					comparableTag = depTag == nil || reflect.TypeOf(depTag).Comparable()
+					if comparableTag {
+						if smallCacheLen > 0 && smallCache[lastCacheIdx].tag == depTag {
+							outgoingTransitionInfo = smallCache[lastCacheIdx].info
+							cached = true
+						} else {
+							for i := 0; i < smallCacheLen; i++ {
+								if smallCache[i].tag == depTag {
+									outgoingTransitionInfo = smallCache[i].info
+									lastCacheIdx = i
+									cached = true
+									break
+								}
+							}
+							if !cached && overflowCache != nil {
+								outgoingTransitionInfo, cached = overflowCache[depTag]
+							}
+						}
+					}
+				}
+
+				if !cached {
+					*outCtx = outgoingTransitionContextImpl{
+						transitionContextImpl{
+							context: ctx,
+							source:  module,
+							dep:     dep.module,
+							depTag:  depTag,
+							config:  config,
+						},
+					}
+					outgoingTransitionInfo = t.mutator.OutgoingTransition(outCtx, srcTransitionInfo)
+					hasErr := len(outCtx.errs) > 0
+					for _, err := range outCtx.errs {
+						mctx.error(err)
+					}
+					if useCache && comparableTag && !hasErr {
+						if smallCacheLen < smallOutgoingCacheSize {
+							smallCache[smallCacheLen] = outgoingTransitionCacheEntry{
+								tag:  depTag,
+								info: outgoingTransitionInfo,
+							}
+							lastCacheIdx = smallCacheLen
+							smallCacheLen++
+						} else {
+							if overflowCache == nil {
+								overflowCache = make(map[DependencyTag]TransitionInfo)
+							}
+							overflowCache[depTag] = outgoingTransitionInfo
+						}
+					}
+				}
+
+				var transitionInfo TransitionInfo
+				if mctx.Failed() {
+					transitionInfo = outgoingTransitionInfo
+				} else {
+					*inCtx = incomingTransitionContextImpl{
+						transitionContextImpl{
+							context: ctx,
+							source:  module,
+							dep:     dep.module,
+							depTag:  depTag,
+							config:  config,
+						},
+					}
+					transitionInfo = t.mutator.IncomingTransition(inCtx, outgoingTransitionInfo)
+					for _, err := range inCtx.errs {
+						mctx.error(err)
+					}
+				}
+
+				variation := transitionInfo.Variation()
+				srcVariationTransitionCache[depIndex] = variation
+				t.addRequiredVariation(dep.module, variation, transitionInfo)
+			}
+			outgoingTransitionVariationCache[srcVariationIndex] = srcVariationTransitionCache
+			transitionInfos = append(transitionInfos, srcTransitionInfo)
+		}
+
+		*outCtx = outgoingTransitionContextImpl{}
+		outgoingTransitionContextPool.Put(outCtx)
+		*inCtx = incomingTransitionContextImpl{}
+		incomingTransitionContextPool.Put(inCtx)
 	}
 	module.outgoingTransitionCache = outgoingTransitionVariationCache
 	module.splitTransitionVariations = transitionVariations
@@ -314,6 +421,11 @@ func (t *transitionMutatorImpl) propagateMutator(mctx BaseModuleContext) {
 	if !mctx.base().context.GetSplitAllVariants() {
 		module.group.registerSupportedVariants(t.name, t.mutator.SplitOnDemand(mctx))
 	}
+}
+
+type outgoingTransitionCacheEntry struct {
+	tag  DependencyTag
+	info TransitionInfo
 }
 
 var (

@@ -15,8 +15,10 @@
 package blueprint
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -492,21 +494,63 @@ func formatTags(tags map[string]string, rule Rule) string {
 	// Maps in golang do not have a guaranteed iteration order, nor is there an
 	// ordered map type in the stdlib, but we need to deterministically generate
 	// the ninja file.
+	ruleName := rule.name()
+	switch len(tags) {
+	case 0:
+		return "rule_name=" + ruleName
+	case 1:
+		for k, v := range tags {
+			return k + "=" + v + ";rule_name=" + ruleName
+		}
+	case 2:
+		var k1, v1, k2, v2 string
+		first := true
+		for k, v := range tags {
+			if first {
+				k1, v1 = k, v
+				first = false
+			} else {
+				k2, v2 = k, v
+			}
+		}
+		if k1 > k2 {
+			k1, v1, k2, v2 = k2, v2, k1, v1
+		}
+		return k1 + "=" + v1 + ";" + k2 + "=" + v2 + ";rule_name=" + ruleName
+	}
+
 	keys := make([]string, 0, len(tags))
-	for k := range tags {
+	totalLen := len("rule_name=") + len(ruleName)
+	for k, v := range tags {
 		keys = append(keys, k)
+		totalLen += len(k) + 1 + len(v) + 1
 	}
 	sort.Strings(keys)
-	pairs := make([]string, 0, len(keys))
+	var sb strings.Builder
+	sb.Grow(totalLen)
 	for _, k := range keys {
-		pairs = append(pairs, k+"="+tags[k])
+		sb.WriteString(k)
+		sb.WriteByte('=')
+		sb.WriteString(tags[k])
+		sb.WriteByte(';')
 	}
-	pairs = append(pairs, "rule_name="+rule.name())
-	return strings.Join(pairs, ";")
+	sb.WriteString("rule_name=")
+	sb.WriteString(ruleName)
+	return sb.String()
 }
 
 func parseBuildParams(scope scope, params *BuildParams,
 	tags map[string]string) (*buildDef, error) {
+	return parseBuildParamsInternal(scope, params, tags, "")
+}
+
+func parseBuildParamsWithTagsPrefix(scope scope, params *BuildParams,
+	tagsPrefix string) (*buildDef, error) {
+	return parseBuildParamsInternal(scope, params, nil, tagsPrefix)
+}
+
+func parseBuildParamsInternal(scope scope, params *BuildParams,
+	tags map[string]string, tagsPrefix string) (*buildDef, error) {
 
 	comment := params.Comment
 	rule := params.Rule
@@ -514,13 +558,6 @@ func parseBuildParams(scope scope, params *BuildParams,
 	b := &buildDef{
 		Comment: comment,
 		Rule:    rule,
-	}
-
-	setVariable := func(name string, value *ninjaString) {
-		if b.Variables == nil {
-			b.Variables = make(map[string]*ninjaString)
-		}
-		b.Variables[name] = value
 	}
 
 	if !scope.IsRuleVisible(rule) {
@@ -567,16 +604,37 @@ func parseBuildParams(scope scope, params *BuildParams,
 
 	b.Default = params.Default
 
+	hasTags := tagsPrefix != "" || len(tags) > 0
+	varCount := 0
+	if params.Depfile != "" {
+		varCount++
+	}
+	if params.Deps != DepsNone {
+		varCount++
+	}
+	if params.Description != "" {
+		varCount++
+	}
+	if hasTags {
+		varCount++
+	}
+	if params.PhonyOutput {
+		varCount++
+	}
+	if varCount > 0 {
+		b.Variables = make(map[string]*ninjaString, varCount)
+	}
+
 	if params.Depfile != "" {
 		value, err := parseNinjaString(scope, params.Depfile)
 		if err != nil {
 			return nil, fmt.Errorf("error parsing Depfile param: %s", err)
 		}
-		setVariable("depfile", value)
+		b.Variables["depfile"] = value
 	}
 
 	if params.Deps != DepsNone {
-		setVariable("deps", simpleNinjaString(params.Deps.String()))
+		b.Variables["deps"] = simpleNinjaString(params.Deps.String())
 	}
 
 	if params.Description != "" {
@@ -584,17 +642,19 @@ func parseBuildParams(scope scope, params *BuildParams,
 		if err != nil {
 			return nil, fmt.Errorf("error parsing Description param: %s", err)
 		}
-		setVariable("description", value)
+		b.Variables["description"] = value
 	}
 
-	if len(tags) > 0 {
-		setVariable("tags", simpleNinjaString(formatTags(tags, rule)))
+	if tagsPrefix != "" {
+		b.Variables["tags"] = simpleNinjaString(tagsPrefix + rule.name())
+	} else if len(tags) > 0 {
+		b.Variables["tags"] = simpleNinjaString(formatTags(tags, rule))
 	}
 
 	argNameScope := rule.scope()
 
 	if len(params.Args) > 0 {
-		b.Args = make(map[Variable]*ninjaString)
+		b.Args = make(map[Variable]*ninjaString, len(params.Args))
 		for name, value := range params.Args {
 			if !rule.isArg(name) {
 				return nil, fmt.Errorf("unknown argument %q", name)
@@ -617,7 +677,7 @@ func parseBuildParams(scope scope, params *BuildParams,
 	}
 
 	if params.PhonyOutput {
-		setVariable("phony_output", simpleNinjaString("true"))
+		b.Variables["phony_output"] = simpleNinjaString("true")
 	}
 
 	return b, nil
@@ -639,42 +699,62 @@ func (b *buildDef) WriteTo(nw *ninjaWriter, nameTracker *nameTracker) error {
 		implicitDepStrings  = b.ImplicitStrings
 		orderOnlyDepStrings = b.OrderOnlyStrings
 		validationStrings   = b.ValidationStrings
+		ruleImplicitDeps    []*ninjaString
+		ruleOrderOnlyDeps   []*ninjaString
 	)
 
 	if b.RuleDef != nil {
-		implicitDeps = append(b.RuleDef.CommandDeps, implicitDeps...)
-		orderOnlys = append(b.RuleDef.CommandOrderOnly, orderOnlys...)
+		ruleImplicitDeps = b.RuleDef.CommandDeps
+		ruleOrderOnlyDeps = b.RuleDef.CommandOrderOnly
 	}
 
-	err := nw.Build(comment, rule, outputs, implicitOuts, explicitDeps, implicitDeps, orderOnlys, validations,
+	err := nw.build(comment, rule, outputs, implicitOuts, explicitDeps, ruleImplicitDeps, implicitDeps, ruleOrderOnlyDeps, orderOnlys, validations,
 		outputStrings, implicitOutStrings, explicitDepStrings,
-		implicitDepStrings, orderOnlyDepStrings.ToSlice(), validationStrings,
+		implicitDepStrings, nil, orderOnlyDepStrings, validationStrings,
 		nameTracker)
 	if err != nil {
 		return err
 	}
 
-	err = writeVariables(nw, b.Variables, nameTracker)
-	if err != nil {
-		return err
-	}
-
-	type nameValuePair struct {
-		name, value string
-	}
-
-	args := make([]nameValuePair, 0, len(b.Args))
-
-	for argVar, value := range b.Args {
-		fullName := nameTracker.Variable(argVar)
-		args = append(args, nameValuePair{fullName, value.Value(nameTracker)})
-	}
-	sort.Slice(args, func(i, j int) bool { return args[i].name < args[j].name })
-
-	for _, pair := range args {
-		err = nw.ScopedAssign(pair.name, pair.value)
+	if len(b.Variables) > 0 {
+		err = writeVariables(nw, b.Variables, nameTracker)
 		if err != nil {
 			return err
+		}
+	}
+
+	switch len(b.Args) {
+	case 0:
+	case 1:
+		for argVar, value := range b.Args {
+			err = nw.ScopedAssignNinjaString(nameTracker.Variable(argVar), value, nameTracker)
+			if err != nil {
+				return err
+			}
+		}
+	default:
+		type nameValuePair struct {
+			name  string
+			value *ninjaString
+		}
+		var stackArgs [8]nameValuePair
+		var args []nameValuePair
+		if len(b.Args) <= len(stackArgs) {
+			args = stackArgs[:0]
+		} else {
+			args = make([]nameValuePair, 0, len(b.Args))
+		}
+		for argVar, value := range b.Args {
+			args = append(args, nameValuePair{nameTracker.Variable(argVar), value})
+		}
+		slices.SortFunc(args, func(a, b nameValuePair) int {
+			return cmp.Compare(a.name, b.name)
+		})
+		for _, pair := range args {
+			err = nw.ScopedAssignNinjaString(pair.name, pair.value, nameTracker)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -689,14 +769,30 @@ func (b *buildDef) WriteTo(nw *ninjaWriter, nameTracker *nameTracker) error {
 }
 
 func writeVariables(nw *ninjaWriter, variables map[string]*ninjaString, nameTracker *nameTracker) error {
+	switch len(variables) {
+	case 0:
+		return nil
+	case 1:
+		for name, value := range variables {
+			return nw.ScopedAssignNinjaString(name, value, nameTracker)
+		}
+		return nil
+	}
+
+	var stackKeys [8]string
 	var keys []string
+	if len(variables) <= len(stackKeys) {
+		keys = stackKeys[:0]
+	} else {
+		keys = make([]string, 0, len(variables))
+	}
 	for k := range variables {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	for _, name := range keys {
-		err := nw.ScopedAssign(name, variables[name].Value(nameTracker))
+		err := nw.ScopedAssignNinjaString(name, variables[name], nameTracker)
 		if err != nil {
 			return err
 		}

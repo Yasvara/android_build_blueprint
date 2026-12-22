@@ -101,7 +101,12 @@ func glob(fs FileSystem, args GlobArgs) (GlobResult, error) {
 		}
 	}
 
-	matches, deps, err := recurseGlob(fs, pattern, false, follow, args.ExpandBraces)
+	var matchTypes map[string]os.FileMode
+	if _, isOsFs := fs.(*osFs); isOsFs {
+		matchTypes = make(map[string]os.FileMode)
+	}
+
+	matches, deps, err := recurseGlob(fs, pattern, false, follow, args.ExpandBraces, matchTypes)
 
 	if err != nil {
 		return GlobResult{}, err
@@ -139,10 +144,17 @@ func glob(fs FileSystem, args GlobArgs) (GlobResult, error) {
 
 	filteredMatches := make([]string, 0, len(matches))
 	for _, match := range matches {
+		if mode, ok := matchTypes[match]; ok && (mode == 0 || mode == os.ModeDir) {
+			if mode == os.ModeDir {
+				match = match + "/"
+			}
+			filteredMatches = append(filteredMatches, match)
+			continue
+		}
 		var info os.FileInfo
 		if follow == DontFollowSymlinks {
 			info, err = fs.Lstat(match)
-			if err == nil && args.FilterDanglingSymlinks {
+			if err == nil && args.FilterDanglingSymlinks && info.Mode()&os.ModeSymlink != 0 {
 				_, err = fs.Stat(match)
 				if os.IsNotExist(err) {
 					// Is a dangling symlink, filter it out
@@ -185,7 +197,7 @@ func glob(fs FileSystem, args GlobArgs) (GlobResult, error) {
 // recurseGlob is a recursive helper function to handle globbing each level of the pattern individually,
 // allowing searched directories to be tracked.  Also handles the recursive glob pattern, **.
 func recurseGlob(fs FileSystem, pattern string, hasRecursive bool,
-	follow ShouldFollowSymlinks, expandBracesFlag bool) (matches, dirs []string, err error) {
+	follow ShouldFollowSymlinks, expandBracesFlag bool, matchTypes map[string]os.FileMode) (matches, dirs []string, err error) {
 
 	if !isWild(pattern, expandBracesFlag) {
 		// If there are no wilds in the pattern, check whether the file exists or not.
@@ -223,20 +235,26 @@ func recurseGlob(fs FileSystem, pattern string, hasRecursive bool,
 		return matches, dirs, GlobInvalidRecursiveErr
 	}
 
-	dirMatches, dirs, err := recurseGlob(fs, dir, hasRecursive, follow, expandBracesFlag)
+	dirMatches, dirs, err := recurseGlob(fs, dir, hasRecursive, follow, expandBracesFlag, matchTypes)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	osfs, isOsFs := fs.(*osFs)
 	for _, m := range dirMatches {
-		isDir, err := fs.IsDir(m)
-		if os.IsNotExist(err) {
-			if isSymlink, _ := fs.IsSymlink(m); isSymlink {
-				return nil, nil, fmt.Errorf("dangling symlink: %s", m)
+		var isDir bool
+		if mode, ok := matchTypes[m]; ok && (mode == 0 || mode == os.ModeDir) {
+			isDir = mode == os.ModeDir
+		} else {
+			isDir, err = fs.IsDir(m)
+			if os.IsNotExist(err) {
+				if isSymlink, _ := fs.IsSymlink(m); isSymlink {
+					return nil, nil, fmt.Errorf("dangling symlink: %s", m)
+				}
 			}
-		}
-		if err != nil {
-			return nil, nil, fmt.Errorf("unexpected error after glob: %s", err)
+			if err != nil {
+				return nil, nil, fmt.Errorf("unexpected error after glob: %s", err)
+			}
 		}
 
 		if isDir {
@@ -257,15 +275,59 @@ func recurseGlob(fs FileSystem, pattern string, hasRecursive bool,
 				} else {
 					expandedFiles = []string{file}
 				}
-				for _, f := range expandedFiles {
-					newMatches, err := fs.glob(filepath.Join(MatchEscape(m), f))
+				if isOsFs && (len(expandedFiles) > 1 || isWild(expandedFiles[0], false)) {
+					for _, f := range expandedFiles {
+						if _, err := filepath.Match(f, ""); err != nil {
+							return nil, nil, err
+						}
+					}
+					entries, err := osfs.ReadDir(m)
 					if err != nil {
-						return nil, nil, err
+						// Match filepath.Glob semantics: ignore directory read errors.
+						continue
 					}
-					if len(f) > 0 && f[0] != '.' {
-						newMatches = filterDotFiles(newMatches)
+					for _, f := range expandedFiles {
+						if f == "" || f == "." || f == ".." {
+							newMatches, err := fs.glob(filepath.Join(MatchEscape(m), f))
+							if err != nil {
+								return nil, nil, err
+							}
+							if len(f) > 0 && f[0] != '.' {
+								newMatches = filterDotFiles(newMatches)
+							}
+							matches = append(matches, newMatches...)
+							continue
+						}
+						skipDot := len(f) > 0 && f[0] != '.'
+						for _, entry := range entries {
+							name := entry.Name()
+							if skipDot && len(name) > 0 && name[0] == '.' {
+								continue
+							}
+							matched, err := filepath.Match(f, name)
+							if err != nil {
+								return nil, nil, err
+							}
+							if matched {
+								matchPath := filepath.Join(m, name)
+								matches = append(matches, matchPath)
+								if matchTypes != nil {
+									matchTypes[matchPath] = entry.Type()
+								}
+							}
+						}
 					}
-					matches = append(matches, newMatches...)
+				} else {
+					for _, f := range expandedFiles {
+						newMatches, err := fs.glob(filepath.Join(MatchEscape(m), f))
+						if err != nil {
+							return nil, nil, err
+						}
+						if len(f) > 0 && f[0] != '.' {
+							newMatches = filterDotFiles(newMatches)
+						}
+						matches = append(matches, newMatches...)
+					}
 				}
 			}
 		}

@@ -21,7 +21,7 @@ import "sync"
 // definition.  When an entity is made live its value is computed based on the
 // configuration.
 type liveTracker struct {
-	sync.Mutex
+	sync.RWMutex
 	config interface{} // Used to evaluate variable, rule, and pool values.
 	ctx    *Context    // Used to evaluate globs
 
@@ -40,7 +40,91 @@ func newLiveTracker(ctx *Context, config interface{}) *liveTracker {
 	}
 }
 
+func (l *liveTracker) lookupRuleLocked(r Rule) (*ruleDef, bool) {
+	if def, ok := l.rules[r]; ok {
+		return def, true
+	}
+	if _, isBuiltin := r.(*builtinRule); isBuiltin {
+		return nil, true
+	}
+	return nil, false
+}
+
+func (l *liveTracker) hasPoolLocked(p Pool) bool {
+	if _, ok := l.pools[p]; ok {
+		return true
+	}
+	_, isBuiltin := p.(*builtinPool)
+	return isBuiltin
+}
+
+func (l *liveTracker) hasVariableLocked(v Variable) bool {
+	if _, ok := l.variables[v]; ok {
+		return true
+	}
+	_, isArg := v.(*argVariable)
+	return isArg
+}
+
+func (l *liveTracker) hasNinjaStringDepsLocked(str *ninjaString) bool {
+	if str.variables == nil {
+		return true
+	}
+	for _, ref := range *str.variables {
+		if ref.variable != nil && !l.hasVariableLocked(ref.variable) {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *liveTracker) hasNinjaStringListDepsLocked(list []*ninjaString) bool {
+	for _, str := range list {
+		if !l.hasNinjaStringDepsLocked(str) {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *liveTracker) hasBuildDefDepsLocked(def *buildDef) (*ruleDef, bool) {
+	ruleDef, ok := l.lookupRuleLocked(def.Rule)
+	if !ok {
+		return nil, false
+	}
+
+	if !l.hasNinjaStringListDepsLocked(def.Outputs) ||
+		!l.hasNinjaStringListDepsLocked(def.Inputs) ||
+		!l.hasNinjaStringListDepsLocked(def.Implicits) ||
+		!l.hasNinjaStringListDepsLocked(def.OrderOnly) ||
+		!l.hasNinjaStringListDepsLocked(def.Validations) {
+		return nil, false
+	}
+
+	for _, value := range def.Variables {
+		if !l.hasNinjaStringDepsLocked(value) {
+			return nil, false
+		}
+	}
+
+	for _, value := range def.Args {
+		if !l.hasNinjaStringDepsLocked(value) {
+			return nil, false
+		}
+	}
+
+	return ruleDef, true
+}
+
 func (l *liveTracker) AddBuildDefDeps(def *buildDef) error {
+	l.RLock()
+	if ruleDef, ok := l.hasBuildDefDepsLocked(def); ok {
+		l.RUnlock()
+		def.RuleDef = ruleDef
+		return nil
+	}
+	l.RUnlock()
+
 	l.Lock()
 	defer l.Unlock()
 
@@ -93,6 +177,13 @@ func (l *liveTracker) AddBuildDefDeps(def *buildDef) error {
 }
 
 func (l *liveTracker) addRule(r Rule) (def *ruleDef, err error) {
+	l.RLock()
+	if def, ok := l.lookupRuleLocked(r); ok {
+		l.RUnlock()
+		return def, nil
+	}
+	l.RUnlock()
+
 	l.Lock()
 	defer l.Unlock()
 	return l.innerAddRule(r)
@@ -141,6 +232,13 @@ func (l *liveTracker) innerAddRule(r Rule) (def *ruleDef, err error) {
 }
 
 func (l *liveTracker) addPool(p Pool) error {
+	l.RLock()
+	if l.hasPoolLocked(p) {
+		l.RUnlock()
+		return nil
+	}
+	l.RUnlock()
+
 	l.Lock()
 	defer l.Unlock()
 	return l.innerAddPool(p)
@@ -165,6 +263,13 @@ func (l *liveTracker) innerAddPool(p Pool) error {
 }
 
 func (l *liveTracker) addVariable(v Variable) error {
+	l.RLock()
+	if l.hasVariableLocked(v) {
+		l.RUnlock()
+		return nil
+	}
+	l.RUnlock()
+
 	l.Lock()
 	defer l.Unlock()
 	return l.innerAddVariable(v)
@@ -198,6 +303,13 @@ func (l *liveTracker) innerAddVariable(v Variable) error {
 }
 
 func (l *liveTracker) addNinjaStringListDeps(list []*ninjaString) error {
+	l.RLock()
+	if l.hasNinjaStringListDepsLocked(list) {
+		l.RUnlock()
+		return nil
+	}
+	l.RUnlock()
+
 	l.Lock()
 	defer l.Unlock()
 	return l.innerAddNinjaStringListDeps(list)
@@ -214,32 +326,51 @@ func (l *liveTracker) innerAddNinjaStringListDeps(list []*ninjaString) error {
 }
 
 func (l *liveTracker) addNinjaStringDeps(str *ninjaString) error {
+	l.RLock()
+	if l.hasNinjaStringDepsLocked(str) {
+		l.RUnlock()
+		return nil
+	}
+	l.RUnlock()
+
 	l.Lock()
 	defer l.Unlock()
 	return l.innerAddNinjaStringDeps(str)
 }
 
 func (l *liveTracker) innerAddNinjaStringDeps(str *ninjaString) error {
-	for _, v := range str.Variables() {
-		err := l.innerAddVariable(v)
-		if err != nil {
-			return err
+	if str.variables == nil {
+		return nil
+	}
+	for _, ref := range *str.variables {
+		if ref.variable != nil {
+			err := l.innerAddVariable(ref.variable)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
 func (l *liveTracker) Eval(n *ninjaString) (string, error) {
-	l.Lock()
-	defer l.Unlock()
+	l.RLock()
+	defer l.RUnlock()
 	return n.Eval(l.variables)
 }
 
 func (l *liveTracker) RemoveVariableIfLive(v Variable) bool {
+	l.RLock()
+	_, isLive := l.variables[v]
+	l.RUnlock()
+	if !isLive {
+		return false
+	}
+
 	l.Lock()
 	defer l.Unlock()
 
-	_, isLive := l.variables[v]
+	_, isLive = l.variables[v]
 	if isLive {
 		delete(l.variables, v)
 	}
@@ -247,10 +378,17 @@ func (l *liveTracker) RemoveVariableIfLive(v Variable) bool {
 }
 
 func (l *liveTracker) RemoveRuleIfLive(r Rule) bool {
+	l.RLock()
+	_, isLive := l.rules[r]
+	l.RUnlock()
+	if !isLive {
+		return false
+	}
+
 	l.Lock()
 	defer l.Unlock()
 
-	_, isLive := l.rules[r]
+	_, isLive = l.rules[r]
 	if isLive {
 		delete(l.rules, r)
 	}

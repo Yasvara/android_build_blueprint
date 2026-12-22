@@ -636,6 +636,7 @@ type moduleContext struct {
 	scope              *localScope
 	actionDefs         localBuildActions
 	handledMissingDeps bool
+	moduleTagsPrefix   string
 }
 
 func EqualModules(m1, m2 ModuleOrProxy) bool {
@@ -959,21 +960,29 @@ func (m *moduleContext) Build(pctx PackageContext, params BuildParams) {
 		*m.module.buildParams = append(*m.module.buildParams, params)
 	}
 
-	def, err := parseBuildParams(m.scope, &params, m.ModuleTags())
+	if m.moduleTagsPrefix == "" {
+		m.moduleTagsPrefix = "module_name=" + m.ModuleName() + ";module_type=" + m.ModuleType() + ";rule_name="
+	}
+	def, err := parseBuildParamsWithTagsPrefix(m.scope, &params, m.moduleTagsPrefix)
 	if err != nil {
 		panic(err)
 	}
 
 	m.actionDefs.buildDefs = append(m.actionDefs.buildDefs, def)
 	if def.OrderOnlyStrings.Len() > 0 {
-		if info, loaded := m.context.orderOnlyStrings.LoadOrStore(def.OrderOnlyStrings, &orderOnlyStringsInfo{
-			dedup:       false,
-			incremental: m.module.buildActionCacheKey != nil,
-		}); loaded {
-			for {
+		incremental := m.module.buildActionCacheKey != nil
+		info, loaded := m.context.orderOnlyStrings.Load(def.OrderOnlyStrings)
+		if !loaded {
+			info, loaded = m.context.orderOnlyStrings.LoadOrStore(def.OrderOnlyStrings, &orderOnlyStringsInfo{
+				dedup:       false,
+				incremental: incremental,
+			})
+		}
+		if loaded {
+			for !(info.dedup && (info.incremental || !incremental)) {
 				cpy := *info
 				cpy.dedup = true
-				cpy.incremental = cpy.incremental || m.module.buildActionCacheKey != nil
+				cpy.incremental = cpy.incremental || incremental
 				if m.context.orderOnlyStrings.CompareAndSwap(def.OrderOnlyStrings, info, &cpy) {
 					break
 				}

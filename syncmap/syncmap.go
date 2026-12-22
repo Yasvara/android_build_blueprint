@@ -63,6 +63,9 @@ func (m *SyncMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 // Any other operations that read from the map will wait for the computation to finish for
 // any keys they read.
 func (m *SyncMap[K, V]) LoadOrCompute(key K, computer func() V) (actual V, loaded bool) {
+	if v, ok := m.Load(key); ok {
+		return v, true
+	}
 	waiter := &syncmapWaiter[V]{value: sync.OnceValue(computer)}
 	v, loaded := m.Map.LoadOrStore(key, waiter)
 	if waiter, ok := v.(*syncmapWaiter[V]); ok {

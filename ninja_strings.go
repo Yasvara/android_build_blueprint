@@ -22,8 +22,6 @@ import (
 	"strings"
 )
 
-const eof = -1
-
 var (
 	defaultEscaper = strings.NewReplacer(
 		"\n", "$\n")
@@ -69,23 +67,10 @@ func simpleNinjaString(str string) *ninjaString {
 	return &ninjaString{str: str}
 }
 
-type parseState struct {
-	scope        scope
-	str          string
-	varStart     int
-	varNameStart int
-	result       *ninjaString
+func isNinjaVarChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') || c == '_' || c == '-'
 }
-
-func (ps *parseState) pushVariable(start, end int, v Variable) {
-	if ps.result.variables == nil {
-		ps.result.variables = &[]variableReference{{start: int32(start), end: int32(end), variable: v}}
-	} else {
-		*ps.result.variables = append(*ps.result.variables, variableReference{start: int32(start), end: int32(end), variable: v})
-	}
-}
-
-type stateFunc func(*parseState, int, rune) (stateFunc, error)
 
 // parseNinjaString parses an unescaped ninja string (i.e. all $<something>
 // occurrences are expected to be variables or $$) and returns a *ninjaString
@@ -106,160 +91,124 @@ func parseNinjaString(scope scope, str string) (*ninjaString, error) {
 // if the string contains ninja variable references, or the original string and nil
 // for the *ninjaString if it doesn't.
 func parseNinjaOrSimpleString(scope scope, str string) (*ninjaString, string, error) {
-	// naively pre-allocate slice by counting $ signs
-	n := strings.Count(str, "$")
-	if n == 0 {
+	firstDollar := strings.IndexByte(str, '$')
+	if firstDollar < 0 {
 		if len(str) > 0 && str[0] == ' ' {
 			str = "$" + str
 		}
 		return nil, str, nil
 	}
-	variableReferences := make([]variableReference, 0, n)
+
+	var variableReferences []variableReference
+	if str[0] == ' ' {
+		capHint := 1 + strings.Count(str[firstDollar:], "$")
+		variableReferences = make([]variableReference, 1, capHint)
+		variableReferences[0] = variableReference{start: 0, end: 1, variable: nil}
+	}
+
+	i := firstDollar
+	for {
+		// str[i] == '$'
+		varStart := i
+		i++
+		if i == len(str) {
+			return nil, "", fmt.Errorf("unexpected end of string after '$'")
+		}
+
+		c := str[i]
+		switch {
+		case isNinjaVarChar(c):
+			varNameStart := i
+			i++
+			for i < len(str) && isNinjaVarChar(str[i]) {
+				i++
+			}
+			v, err := scope.LookupVariable(str[varNameStart:i])
+			if err != nil {
+				if i == len(str) {
+					return nil, "", err
+				}
+				return nil, "", fmt.Errorf("error parsing ninja string %q: %s", str, err)
+			}
+			if variableReferences == nil {
+				capHint := 1 + strings.Count(str[i:], "$")
+				variableReferences = make([]variableReference, 0, capHint)
+			}
+			variableReferences = append(variableReferences, variableReference{
+				start:    int32(varStart),
+				end:      int32(i),
+				variable: v,
+			})
+			if i == len(str) {
+				goto done
+			}
+			if str[i] == '$' {
+				continue
+			}
+			// str[i] is a non-var, non-'$' byte; advance past it before searching for next '$'.
+			i++
+
+		case c == '$':
+			// Just a "$$". Advance past the second '$'.
+			i++
+
+		case c == '{':
+			varNameStart := i + 1
+			i++
+			for i < len(str) {
+				b := str[i]
+				if isNinjaVarChar(b) || b == '.' {
+					i++
+					continue
+				}
+				if b == '}' {
+					if varNameStart == i {
+						return nil, "", fmt.Errorf("error parsing ninja string %q: empty variable name at byte offset %d", str, i)
+					}
+					v, err := scope.LookupVariable(str[varNameStart:i])
+					if err != nil {
+						return nil, "", fmt.Errorf("error parsing ninja string %q: %s", str, err)
+					}
+					if variableReferences == nil {
+						capHint := 1 + strings.Count(str[i+1:], "$")
+						variableReferences = make([]variableReference, 0, capHint)
+					}
+					variableReferences = append(variableReferences, variableReference{
+						start:    int32(varStart),
+						end:      int32(i + 1),
+						variable: v,
+					})
+					i++
+					goto nextDollar
+				}
+				return nil, "", fmt.Errorf("error parsing ninja string %q: invalid character in variable name at byte offset %d", str, i)
+			}
+			return nil, "", fmt.Errorf("unexpected end of string in variable name")
+
+		default:
+			return nil, "", fmt.Errorf("error parsing ninja string %q: invalid character after '$' at byte offset %d", str, i)
+		}
+
+	nextDollar:
+		if i >= len(str) {
+			break
+		}
+		next := strings.IndexByte(str[i:], '$')
+		if next < 0 {
+			break
+		}
+		i += next
+	}
+
+done:
 	result := &ninjaString{
-		str:       str,
-		variables: &variableReferences,
+		str: str,
 	}
-
-	parseState := &parseState{
-		scope:  scope,
-		str:    str,
-		result: result,
+	if len(variableReferences) > 0 {
+		refs := variableReferences
+		result.variables = &refs
 	}
-
-	state := parseFirstRuneState
-	var err error
-	for i := 0; i < len(str); i++ {
-		r := rune(str[i])
-		state, err = state(parseState, i, r)
-		if err != nil {
-			return nil, "", fmt.Errorf("error parsing ninja string %q: %s", str, err)
-		}
-	}
-
-	_, err = state(parseState, len(parseState.str), eof)
-	if err != nil {
-		return nil, "", err
-	}
-
-	// All the '$' characters counted initially could have been "$$" escapes, leaving no
-	// variable references.  Deallocate the variables slice if so.
-	if len(*result.variables) == 0 {
-		result.variables = nil
-	}
-
 	return result, "", nil
-}
-
-func parseFirstRuneState(state *parseState, i int, r rune) (stateFunc, error) {
-	if r == ' ' {
-		state.pushVariable(0, 1, nil)
-	}
-	return parseStringState(state, i, r)
-}
-
-func parseStringState(state *parseState, i int, r rune) (stateFunc, error) {
-	switch {
-	case r == '$':
-		state.varStart = i
-		return parseDollarStartState, nil
-
-	case r == eof:
-		return nil, nil
-
-	default:
-		return parseStringState, nil
-	}
-}
-
-func parseDollarStartState(state *parseState, i int, r rune) (stateFunc, error) {
-	switch {
-	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z',
-		r >= '0' && r <= '9', r == '_', r == '-':
-		// The beginning of a of the variable name.
-		state.varNameStart = i
-		return parseDollarState, nil
-
-	case r == '$':
-		// Just a "$$".  Go back to parseStringState.
-		return parseStringState, nil
-
-	case r == '{':
-		// This is a bracketted variable name (e.g. "${blah.blah}").
-		state.varNameStart = i + 1
-		return parseBracketsState, nil
-
-	case r == eof:
-		return nil, fmt.Errorf("unexpected end of string after '$'")
-
-	default:
-		// This was some arbitrary character following a dollar sign,
-		// which is not allowed.
-		return nil, fmt.Errorf("invalid character after '$' at byte "+
-			"offset %d", i)
-	}
-}
-
-func parseDollarState(state *parseState, i int, r rune) (stateFunc, error) {
-	switch {
-	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z',
-		r >= '0' && r <= '9', r == '_', r == '-':
-		// A part of the variable name.  Keep going.
-		return parseDollarState, nil
-	}
-
-	// The variable name has ended, output what we have.
-	v, err := state.scope.LookupVariable(state.str[state.varNameStart:i])
-	if err != nil {
-		return nil, err
-	}
-
-	state.pushVariable(state.varStart, i, v)
-
-	switch {
-	case r == '$':
-		// A dollar after the variable name (e.g. "$blah$").  Start a new one.
-		state.varStart = i
-		return parseDollarStartState, nil
-
-	case r == eof:
-		return nil, nil
-
-	default:
-		return parseStringState, nil
-	}
-}
-
-func parseBracketsState(state *parseState, i int, r rune) (stateFunc, error) {
-	switch {
-	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z',
-		r >= '0' && r <= '9', r == '_', r == '-', r == '.':
-		// A part of the variable name.  Keep going.
-		return parseBracketsState, nil
-
-	case r == '}':
-		if state.varNameStart == i {
-			// The brackets were immediately closed.  That's no good.
-			return nil, fmt.Errorf("empty variable name at byte offset %d",
-				i)
-		}
-
-		// This is the end of the variable name.
-		v, err := state.scope.LookupVariable(state.str[state.varNameStart:i])
-		if err != nil {
-			return nil, err
-		}
-
-		state.pushVariable(state.varStart, i+1, v)
-		return parseStringState, nil
-
-	case r == eof:
-		return nil, fmt.Errorf("unexpected end of string in variable name")
-
-	default:
-		// This character isn't allowed in a variable name.
-		return nil, fmt.Errorf("invalid character in variable name at "+
-			"byte offset %d", i)
-	}
 }
 
 // parseNinjaStrings converts a list of strings to *ninjaStrings by finding the references
@@ -325,16 +274,196 @@ func parseNinjaOrSimpleStrings(scope scope, strs []string) ([]*ninjaString, []st
 	return ninjaStrings, simpleStrings, nil
 }
 
+// writeEscapedDefault writes s to w, escaping '\n' as "$\n" without allocations.
+func writeEscapedDefault(w io.StringWriter, s string) {
+	idx := strings.IndexByte(s, '\n')
+	if idx < 0 {
+		if len(s) > 0 {
+			_, _ = w.WriteString(s)
+		}
+		return
+	}
+	for {
+		if idx > 0 {
+			_, _ = w.WriteString(s[:idx])
+		}
+		_, _ = w.WriteString("$\n")
+		s = s[idx+1:]
+		idx = strings.IndexByte(s, '\n')
+		if idx < 0 {
+			if len(s) > 0 {
+				_, _ = w.WriteString(s)
+			}
+			return
+		}
+	}
+}
+
+// escapeDefaultString escapes '\n' as "$\n", returning s unchanged with zero
+// allocations when no newline is present.
+func escapeDefaultString(s string) string {
+	if strings.IndexByte(s, '\n') < 0 {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s) + 4)
+	writeEscapedDefault(&sb, s)
+	return sb.String()
+}
+
+// writeEscapedInput writes s to w, escaping '\n' as "$\n" and ' ' as "$ "
+// without allocations or generic replacer trie lookups.
+func writeEscapedInput(w io.StringWriter, s string) {
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ':
+			if i > start {
+				_, _ = w.WriteString(s[start:i])
+			}
+			_, _ = w.WriteString("$ ")
+			start = i + 1
+		case '\n':
+			if i > start {
+				_, _ = w.WriteString(s[start:i])
+			}
+			_, _ = w.WriteString("$\n")
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		_, _ = w.WriteString(s[start:])
+	}
+}
+
+// writeEscapedOutput writes s to w, escaping '\n' as "$\n", ' ' as "$ ",
+// and ':' as "$:" without allocations or generic replacer trie lookups.
+func writeEscapedOutput(w io.StringWriter, s string) {
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ':
+			if i > start {
+				_, _ = w.WriteString(s[start:i])
+			}
+			_, _ = w.WriteString("$ ")
+			start = i + 1
+		case ':':
+			if i > start {
+				_, _ = w.WriteString(s[start:i])
+			}
+			_, _ = w.WriteString("$:")
+			start = i + 1
+		case '\n':
+			if i > start {
+				_, _ = w.WriteString(s[start:i])
+			}
+			_, _ = w.WriteString("$\n")
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		_, _ = w.WriteString(s[start:])
+	}
+}
+
 func (n *ninjaString) Value(nameTracker *nameTracker) string {
 	if n.variables == nil || len(*n.variables) == 0 {
-		return defaultEscaper.Replace(n.str)
+		return escapeDefaultString(n.str)
 	}
-	str := &strings.Builder{}
-	n.ValueWithEscaper(str, nameTracker, defaultEscaper)
+	var str strings.Builder
+	str.Grow(len(n.str) + len(*n.variables)*16)
+	n.writeDefault(&str, nameTracker)
 	return str.String()
 }
 
+func (n *ninjaString) writeDefault(w io.StringWriter, nameTracker *nameTracker) {
+	if n.variables == nil || len(*n.variables) == 0 {
+		writeEscapedDefault(w, n.str)
+		return
+	}
+
+	i := 0
+	for _, v := range *n.variables {
+		if int(v.start) > i {
+			writeEscapedDefault(w, n.str[i:v.start])
+		}
+		if v.variable == nil {
+			_, _ = w.WriteString("$ ")
+		} else {
+			_, _ = w.WriteString("${")
+			_, _ = w.WriteString(nameTracker.Variable(v.variable))
+			_, _ = w.WriteString("}")
+		}
+		i = int(v.end)
+	}
+	if i < len(n.str) {
+		writeEscapedDefault(w, n.str[i:])
+	}
+}
+
+func (n *ninjaString) writeInput(w io.StringWriter, nameTracker *nameTracker) {
+	if n.variables == nil || len(*n.variables) == 0 {
+		writeEscapedInput(w, n.str)
+		return
+	}
+
+	i := 0
+	for _, v := range *n.variables {
+		if int(v.start) > i {
+			writeEscapedInput(w, n.str[i:v.start])
+		}
+		if v.variable == nil {
+			_, _ = w.WriteString("$ ")
+		} else {
+			_, _ = w.WriteString("${")
+			_, _ = w.WriteString(nameTracker.Variable(v.variable))
+			_, _ = w.WriteString("}")
+		}
+		i = int(v.end)
+	}
+	if i < len(n.str) {
+		writeEscapedInput(w, n.str[i:])
+	}
+}
+
+func (n *ninjaString) writeOutput(w io.StringWriter, nameTracker *nameTracker) {
+	if n.variables == nil || len(*n.variables) == 0 {
+		writeEscapedOutput(w, n.str)
+		return
+	}
+
+	i := 0
+	for _, v := range *n.variables {
+		if int(v.start) > i {
+			writeEscapedOutput(w, n.str[i:v.start])
+		}
+		if v.variable == nil {
+			_, _ = w.WriteString("$ ")
+		} else {
+			_, _ = w.WriteString("${")
+			_, _ = w.WriteString(nameTracker.Variable(v.variable))
+			_, _ = w.WriteString("}")
+		}
+		i = int(v.end)
+	}
+	if i < len(n.str) {
+		writeEscapedOutput(w, n.str[i:])
+	}
+}
+
 func (n *ninjaString) ValueWithEscaper(w io.StringWriter, nameTracker *nameTracker, escaper *strings.Replacer) {
+	switch escaper {
+	case defaultEscaper:
+		n.writeDefault(w, nameTracker)
+		return
+	case inputEscaper:
+		n.writeInput(w, nameTracker)
+		return
+	case outputEscaper:
+		n.writeOutput(w, nameTracker)
+		return
+	}
 
 	if n.variables == nil || len(*n.variables) == 0 {
 		w.WriteString(escaper.Replace(n.str))

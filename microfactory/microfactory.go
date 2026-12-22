@@ -490,7 +490,8 @@ func (p *GoPackage) Compile(config *Config, outDir string) error {
 	shaFile := p.output + ".hash"
 
 	hash := sha1.New()
-	fmt.Fprintln(hash, runtime.GOOS, runtime.GOARCH, config.GoVersion)
+	debugOpt := os.Getenv("SOONG_MICROFACTORY_DEBUG") == "1"
+	fmt.Fprintln(hash, runtime.GOOS, runtime.GOARCH, config.GoVersion, "opt=", !debugOpt)
 
 	srcRoot, err := os.Getwd()
 	if err != nil {
@@ -498,13 +499,16 @@ func (p *GoPackage) Compile(config *Config, outDir string) error {
 	}
 
 	cmd := exec.Command(filepath.Join(goToolDir, "compile"),
-		"-N", "-l", // Disable optimization and inlining so that debugging works better
 		"-o", p.output,
 		"-p", p.Name,
 		"-complete", "-pack", "-nolocalimports",
 		// We explicitly don't track this -trimpath srcRoot in the hash as it's different for everyone, and
 		// moving the source tree shouldn't cause rebuilds
 		"-trimpath", srcRoot)
+	if debugOpt {
+		// Disable optimization and inlining so that debugging works better
+		cmd.Args = append(cmd.Args, "-N", "-l")
+	}
 
 	cmd.Env = []string{
 		"GOROOT=" + getGoRoot(),

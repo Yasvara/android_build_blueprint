@@ -179,7 +179,10 @@ type stringList []string
 // calculateProviderHash stores the hash of the providers of this module into
 // moduleInfo.providersHash, and the hash of the providers of this module and
 // all transitive dependencies into moduleInfo.transitiveProvidersHash.
-func (m *moduleInfo) calculateProviderHash() {
+func (m *moduleInfo) calculateProviderHash(c *Context) {
+	if !c.GetIncrementalEnabled() {
+		return
+	}
 	var err error
 	m.providersHash, err = proptools.CalculateHash(hashList(m.providerInitialValueHashes))
 	if err != nil {

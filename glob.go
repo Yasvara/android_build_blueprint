@@ -40,6 +40,7 @@ func (c *Context) glob(args pathtools.GlobArgs) ([]string, error) {
 	// key.  Make a copy first to avoid modifying the caller's version.
 	excludes := slices.Clone(args.Excludes)
 	sort.Strings(excludes)
+	args.Excludes = excludes
 
 	key := globToKey(args)
 

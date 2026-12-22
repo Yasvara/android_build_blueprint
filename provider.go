@@ -214,22 +214,26 @@ func (c *Context) setProviderInternal(info *providerInfo, provider *providerKey,
 
 	info.providers[provider.id] = value
 
-	containsConfigurableChan := make(chan bool)
-	go func() {
-		containsConfigurableChan <- proptools.ContainsConfigurable(value)
-	}()
-
-	if info.providerInitialValueHashes == nil {
-		info.providerInitialValueHashes = make([]proptools.Hash, len(providerRegistry))
+	if value != nil {
+		switch value.(type) {
+		case bool, string, int, int32, int64, uint, uint32, uint64, []string:
+			// Primitive types and string slices can never contain Configurable objects.
+		default:
+			if proptools.ContainsConfigurable(value) {
+				panic(fmt.Sprintf("Providers can't contain Configurable objects: %s", provider.typ))
+			}
+		}
 	}
-	hash, err := proptools.CalculateHashReflection(value)
-	if err != nil {
-		panic(fmt.Sprintf("Can't set value of provider %s: %s", provider.typ, err.Error()))
-	}
-	info.providerInitialValueHashes[provider.id] = hash
 
-	if <-containsConfigurableChan {
-		panic(fmt.Sprintf("Providers can't contain Configurable objects: %s", provider.typ))
+	if c.GetIncrementalEnabled() {
+		if info.providerInitialValueHashes == nil {
+			info.providerInitialValueHashes = make([]proptools.Hash, len(providerRegistry))
+		}
+		hash, err := proptools.CalculateHashReflection(value)
+		if err != nil {
+			panic(fmt.Sprintf("Can't set value of provider %s: %s", provider.typ, err.Error()))
+		}
+		info.providerInitialValueHashes[provider.id] = hash
 	}
 }
 
